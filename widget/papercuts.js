@@ -645,7 +645,13 @@
       .mini, .iconbtn { width: 44px; height: 44px; }
       .tool { height: 44px; }
       button.send { height: 48px; }
-      .tab { padding-left: 10px; padding-right: 10px; }
+      .tab { box-sizing: border-box; width: 44px; min-height: 44px; padding: 8px 4px 8px 18px; gap: 4px; justify-content: center; background: none; box-shadow: none; opacity: .75; }
+      .tab:hover { padding-right: 4px; }
+      .tab:focus-visible { opacity: 1; }
+      .tab::before { content: ''; position: absolute; z-index: -1; inset: 0 0 0 18px; background: var(--pc-ink); border-radius: 10px 0 0 10px; }
+      .tab .label { display: none; }
+      .tab .ico { width: 16px; height: 16px; }
+      .tab .bubble { min-width: 16px; height: 16px; padding: 0 3px; }
       .shortcuts button { min-height: 32px; }
     }
 
@@ -1188,11 +1194,16 @@
     const listText = () => { const f = items.filter((i) => i.state === 'closed').length; return t.list(items.length - f, f); };
     const seen = () => { try { return JSON.parse(localStorage.getItem(SEEN_KEY) || '{}') || {}; } catch (_) { return {}; } };
     const unseen = () => { const s = seen(); return items.filter((i) => i.replyCount > (s[i.issue] || 0)).length; };
+    function nameTab() {
+      const waiting = Number(els.count.textContent), replies = Number(els.replies.textContent);
+      els.tab.setAttribute('aria-label', els.tab.title + (waiting ? t.waiting(waiting) : '') + (replies ? t.replies(replies) : ''));
+    }
     function markSeen() {
       const s = seen();
       for (const i of items) s[i.issue] = i.replyCount;
       try { localStorage.setItem(SEEN_KEY, JSON.stringify(s)); } catch (_) { /* no badge memory */ }
       els.replies.textContent = '';
+      nameTab();
       els.listDot.hidden = true;
       els.listBtn.title = '';
     }
@@ -1211,7 +1222,7 @@
       els.replies.textContent = n ? String(n) : '';
       els.listDot.hidden = !n;
       els.listBtn.title = n ? t.replies(n).replace(/^ · /, '') : '';
-      els.tab.setAttribute('aria-label', t.tabTitle + (n ? t.replies(n) : ''));
+      nameTab();
       if (!els.listView.hidden) renderList();
     }
     function goTo(p) {
@@ -1560,7 +1571,7 @@
       const label = combo.split(/[+\s]+/).filter(Boolean).map((x) => (x.length === 1 ? x.toUpperCase() : x[0].toUpperCase() + x.slice(1))).join('+');
       const plain = t.tabTitle.replace(/ \(.*\)$/, '');
       els.tab.title = `${plain} (${label})`;
-      els.tab.setAttribute('aria-label', `${plain} (${label})`);
+      nameTab();
       els.tab.setAttribute('aria-keyshortcuts', label);
       els.shortcutKeys.textContent = label;
     } else {
@@ -1630,6 +1641,7 @@
         const n = (await queued()).length;
         els.count.textContent = n ? String(n) : '';
         els.count.title = n ? t.waiting(n).replace(/^ · /, '') : '';
+        nameTab();
       },
       notice(text, href, label) {
         if (href) setStatus('warn', text, h('a', { href, target: '_blank', rel: 'noopener' }, label || href));

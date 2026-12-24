@@ -40,7 +40,7 @@ First, run a relay (see [Run the relay](#run-the-relay)). Then add one tag to th
 <script src="https://papercuts.lab.example.com/papercuts.js" data-repo="owner/name"></script>
 ```
 
-Load the page. The tab "Papercut" shows at the right edge. The keyboard shortcut is `Alt+Shift+P`. `Ctrl+Enter` sends. You can drag the tab up or down, and the page keeps the position.
+Load the page. The tab "Papercut" shows at the right edge. The keyboard shortcut is `Alt+Shift+P`. `Ctrl+Enter` sends. You can drag the tab up or down, and the page keeps the position. On a touch screen the tab is a small sign without the word, so that it covers little of the page.
 
 If the relay does not answer, the page shows no tab.
 
