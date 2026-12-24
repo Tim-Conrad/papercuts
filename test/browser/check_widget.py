@@ -193,6 +193,40 @@ def sheet_checks(browser, ctl, page_url, width):
     touch.close()
 
 
+def small_tab_checks(browser, ctl, page_url, width):
+    """On a touch screen the tab is a small sign: no label, a target of 44 px, and a name with the number."""
+    control(ctl, "/mode?m=ok")
+    touch = browser.new_context(viewport={"width": width, "height": 860}, has_touch=True, is_mobile=True)
+    page = touch.new_page()
+    page.goto(page_url)
+    ready(page)
+    tab = page.locator("papercuts-widget").locator(".tab")
+    name = tab.get_attribute("aria-label")
+    check(f"{width}: touch: the tab has no visible label", tab.locator(".label").is_hidden())
+    box = tab.bounding_box()
+    check(f"{width}: touch: the target of the tab is at least 44 px", box["width"] >= 44 and box["height"] >= 44, str(box))
+    check(f"{width}: touch: the tab stays small", box["width"] <= 48 and box["height"] <= 72, str(box))
+    check(f"{width}: touch: the tab keeps its name", "Report a papercut" in name, name)
+
+    control(ctl, "/mode?m=down")
+    page.evaluate("papercuts.report({kind: 'bug', text: 'waits for the relay ' + innerWidth, from: 'human'})")
+    page.wait_for_function(f"{SHADOW}.querySelector('.tab .count').textContent === '1'", timeout=5000)
+    name = tab.get_attribute("aria-label")
+    check(f"{width}: touch: the name of the tab tells the reports that wait", "1 waiting" in name, name)
+    check(f"{width}: touch: the number is visible", tab.locator(".count").is_visible())
+    control(ctl, "/mode?m=ok")
+    tab.tap()
+    check(f"{width}: touch: a tap opens the panel", page.locator("papercuts-widget").locator(".panel").is_visible())
+    touch.close()
+
+    ctx = browser.new_context(viewport={"width": width, "height": 860})
+    page = ctx.new_page()
+    page.goto(page_url)
+    ready(page)
+    check(f"{width}: mouse: the tab keeps its label", page.locator("papercuts-widget").locator(".tab .label").is_visible())
+    ctx.close()
+
+
 def list_checks(browser, ctl, page_url, width):
     """The list of open papercuts in the panel: replies, badge, go to place."""
     control(ctl, "/mode?m=ok")
@@ -944,7 +978,7 @@ def main():
                 ctx.close()
 
             for width in (412, 1440):
-                for group in (v2_base_checks, sheet_checks, list_checks, parity_checks, v022_checks, v03_checks, speech_checks, lang_checks, review_checks, mark_checks, bg_send_checks):
+                for group in (v2_base_checks, small_tab_checks, sheet_checks, list_checks, parity_checks, v022_checks, v03_checks, speech_checks, lang_checks, review_checks, mark_checks, bg_send_checks):
                     if not only or group.__name__ in only:
                         group(browser, ctl, page_url, width)
 
