@@ -10,7 +10,7 @@ The rules: https://github.com/Tim-Conrad/app-template/blob/main/docs/stack.md
   (its own server on port 8000), plus `runtimePackages`, `env` and `checks`. Every lint and
   test of the app belongs in `checks`, so `nix flake check` runs it.
 - A site gets, at container start: the papercuts tag in `papercutsPages` when `PAPERCUTS_URL`
-  is set, `/version.json`, and the device viewer `/dev.html` in previews (`DEV_TOOLS=1`).
+  is set (`papercutsGesture = false` turns off its two-finger long press, for games), `/version.json`, and the device viewer `/dev.html` in previews (`DEV_TOOLS=1`).
 - **Mobile first**: check every UI change at phone and desktop size (`/dev.html` of the preview).
 - The Docker image is built by Nix (`nix/default.nix`), not a Dockerfile; it runs as uid 1000
   with a read-only root. `nix/default.nix` belongs to the template: change it in app-template,
@@ -24,9 +24,12 @@ browser tab. Every app has its own; the template's letter is only a placeholder
 - One clear idea a person recognises at 48 px (a barcode for a scanner, a checklist for
   todos). Bold, simple shapes; no text, no tiny details, at most four colours.
 - `viewBox="0 0 512 512"`, a full rounded-square background (`rx="96"`) in the app's colour,
-  `data-bg` set to that colour, the motif inside the central 80 % (Android cuts maskable icons).
+  `data-bg` set to that colour, the symbol within 66 units of Android's 108-unit icon grid
+  (the part that no launcher cuts). `icon.svg` shows the middle 72 units, so that is its central 91 %.
 - Readable on light and dark home screens; no scripts or external references (checked).
 - Then `nix run .#icons` (PNG icons for the manifest) and look at it in `/dev.html`.
+- Never write a version into a manifest's icon URL: the build adds `?v=<hash of the file>`, so Chrome
+  offers a changed icon to installed apps. `nix flake check` (`icons`) proves it.
 
 ## Version
 
@@ -38,6 +41,8 @@ looks for it). It is also in the image label `org.opencontainers.image.version`.
 
 ## Commands
 
+- An agent's shell does not load direnv. Run each command of the repo as `direnv exec . <command>`.
+  The first run in a fresh worktree installs `node_modules`. After `package-lock.json` changes, the next run installs `node_modules` again (`npm-sync`).
 - `nix flake check`: the checks of `nix/local.nix` and the image build. Run it before every PR.
 - `wt up`: preview of this worktree; `/dev.html` there shows the devices.
 - `nix run .#icons` after a change to `icon.svg`.
@@ -71,6 +76,7 @@ Report friction with papercuts. Each papercut is a GitHub issue with the label `
 
 - `.github/papercuts.json` defines what a papercut of this repo contains: kinds, fields for agents, quick phrases, labels, assignees. After a change, run `papercuts config --file .github/papercuts.json --check`.
 - The page loads the widget only when `PAPERCUTS_URL` is set. Keep it out of every published copy, and keep the test that checks this.
+- Usage analytics: the page loads `/_usage/usage.js` only when `USAGE_URL` is set (docs/stack.md of app-template, "Usage analytics"). Events are named in this app's schema in github.com/Tim-Conrad/usage; an event that is not there is refused. Ask an agent question about real use with `usage-axi app <app>`.
 - Page hooks: `window.papercutsContext(el)` adds fields, `window.papercutsHidden()` hides the tab, `window.papercutsReplay()` records clicks for replay, `papercuts.open({ text, marks })` opens the panel with a draft.
 - The full guide: https://github.com/Tim-Conrad/papercuts#integrate-papercuts-into-an-app
 <!-- papercuts:end -->
