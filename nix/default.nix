@@ -8,6 +8,7 @@
 #   checks.*            lint, types, tests, image build: `nix flake check`
 #   apps.load           build the image and `docker load` it; prints the image reference
 #   apps.gen-api        regenerate frontend/src/api/{openapi.json,schema.d.ts}  [fullstack]
+#   checks.icons        the manifest's icon URLs carry the content of the icons (icon-urls.py)
 #   apps.icons          PNG icons from frontend/public/icon.svg (custom: local.iconDir)
 #   apps.dep-guard      lock files: no new vulnerability, foreign source or fresh flake pin
 #   apps.biome/ruff     the pinned linters (git hooks in .githooks use them)
@@ -42,6 +43,11 @@ let
     service = null;
     # HTML pages (relative to the site) that get the papercuts tag when PAPERCUTS_URL is set.
     papercutsPages = [ "index.html" ];
+    # false: no two-finger long press opens the papercuts panel (data-gesture="off"), for pages
+    # played with two fingers such as games. The tab and a #papercut link still open it.
+    papercutsGesture = true;
+    # Unknown paths of a site get index.html (client-side routes of an SPA); false: a 404.
+    spaFallback = true;
     # Where icon.svg lives and the PNG icons go (`nix run .#icons`).
     iconDir = if custom then "." else "frontend/public";
     # Extra tools, environment variables and shell code for the dev shell.
@@ -52,9 +58,16 @@ let
     # there (Docker copies the owner into a new volume).
     dataDirs = [ ];
   }
-  // localFn (builtins.intersectAttrs (builtins.functionArgs localFn) {
-    inherit pkgs lib inputs tpl;
-  });
+  // localFn (
+    builtins.intersectAttrs (builtins.functionArgs localFn) {
+      inherit
+        pkgs
+        lib
+        inputs
+        tpl
+        ;
+    }
+  );
 
   # The version every app shows: the date of the commit and its short hash, e.g.
   # 2026.11.15+8682f7b. Nothing to bump by hand; a dirty tree ends in "-dirty".
@@ -140,6 +153,8 @@ let
       ruff
       cleanSrc
       ;
+    # fullstack: the backend's Python environment with the dev dependencies (for extra checks).
+    devVenv = if fullstack then backend.devVenv else null;
     # An npm project of the repo (needs its package-lock.json), e.g. a Vite build:
     #   tpl.npmBuild { src = tpl.cleanSrc ../.; }        -> dist/ as the site
     #   tpl.npmBuild { src = ...; script = "test"; install = "touch $out"; }   -> a check
@@ -169,6 +184,8 @@ let
       };
     # A check that runs a command in a copy of `src` (no network), e.g.
     #   tpl.runCheck "unit" (tpl.cleanSrc ../.) [ pkgs.nodejs ] "node --test test/"
+    # It fails after 30 minutes: a test that waits for a browser or the network never hangs
+    # `nix flake check` (the sandbox has neither).
     runCheck =
       checkName: src: inputs: cmd:
       pkgs.runCommand "${name}-${checkName}" { nativeBuildInputs = inputs; } ''
@@ -176,7 +193,8 @@ let
         chmod -R u+w src
         cd src
         export HOME=$TMPDIR
-        ${cmd}
+        timeout --kill-after=30 1800 ${pkgs.bash}/bin/bash -e -o pipefail -c ${lib.escapeShellArg cmd} \
+          || { rc=$?; [ $rc -ne 124 ] || echo "${checkName}: timed out after 30 minutes" >&2; exit $rc; }
         touch $out
       '';
   };
@@ -186,12 +204,24 @@ let
     let
       workspace = inputs.uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ../backend; };
       overlay = workspace.mkPyprojectOverlay { sourcePreference = "wheel"; };
+      project = (lib.importTOML ../backend/pyproject.toml).project.name;
+      appSrc = _final: prev: {
+        ${project} = prev.${project}.overrideAttrs {
+          src = fs.toSource {
+            root = ../backend;
+            fileset = fs.difference ../backend (
+              fs.unions ([ (fs.maybeMissing ../backend/tests) ] ++ junk ../backend)
+            );
+          };
+        };
+      };
       pythonSet =
         (pkgs.callPackage inputs.pyproject-nix.build.packages { inherit python; }).overrideScope
           (
             lib.composeManyExtensions [
               inputs.pyproject-build-systems.overlays.wheel
               overlay
+              appSrc
               local.pythonOverlay
             ]
           );
@@ -211,8 +241,15 @@ let
 
   # ---------- image ----------
   envList = lib.mapAttrsToList (k: v: "${k}=${toString v}") local.env;
+  usageJs = pkgs.runCommand "usage-js" { } ''
+    mkdir -p $out
+    cp ${./usage/usage.js} $out/usage.js
+    echo "${(builtins.fromJSON (builtins.readFile ./usage/usage.json)).sha256}  $out/usage.js" | sha256sum -c --quiet
+  '';
   baseEnv = [
     "APP_VERSION=${version}"
+    "USAGE_APP=${name}"
+    "USAGE_JS=${usageJs}/usage.js"
     "TZ=Europe/Berlin"
     "TZDIR=${pkgs.tzdata}/share/zoneinfo"
     "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
@@ -249,91 +286,170 @@ let
       throw "nix/local.nix of a custom app sets `site` (static files) or `service`"
     else
       frontend;
-  serveStatic = pkgs.writeShellApplication {
-    name = "serve-static";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.gnused
-    ];
-    text = ''
-      site=${siteRoot}
-      pages=/tmp/pages
-      rm -rf "$pages" /tmp/nginx
-      mkdir -p "$pages" /tmp/nginx
-      url=''${PAPERCUTS_URL:-}
-      url=''${url%/}
-      repo=''${PAPERCUTS_REPO:-${name}}
-      inject=0
-      case "$url" in
-        "") ;;
-        http://* | https://*)
-          if [[ $url =~ ^https?://[A-Za-z0-9._:-]+$ && $repo =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            inject=1
-            echo "serve-static: papercuts widget from $url"
+  iconUrls = "${python}/bin/python3 -I ${./icon-urls.py}";
+  stampedManifests =
+    pkgs.runCommand "${name}-manifests" { }
+      "mkdir $out\n${lib.optionalString custom "${iconUrls} stamp ${siteRoot} $out"}";
+  serveStatic = serve siteRoot stampedManifests;
+  serve =
+    site: manifests:
+    let
+      etags = pkgs.runCommand "${name}-etags" { } "${python}/bin/python3 -I ${./etags.py} ${site} > $out";
+    in
+    pkgs.writeShellApplication {
+      name = "serve-static";
+      runtimeInputs = [
+        pkgs.coreutils
+        pkgs.gnused
+        pkgs.findutils
+      ];
+      text = ''
+        site=${site}
+        pages=/tmp/pages
+        rm -rf "$pages" /tmp/nginx
+        mkdir -p "$pages" /tmp/nginx
+        cp -r --no-preserve=mode ${manifests}/. "$pages/"
+        url=''${PAPERCUTS_URL:-}
+        url=''${url%/}
+        repo=''${PAPERCUTS_REPO:-${name}}
+        inject=0
+        case "$url" in
+          "") ;;
+          http://* | https://*)
+            if [[ $url =~ ^https?://[A-Za-z0-9._:-]+$ && $repo =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              inject=1
+              echo "serve-static: papercuts widget from $url"
+            else
+              echo "serve-static: PAPERCUTS_URL or PAPERCUTS_REPO is not plain; no papercuts widget" >&2
+            fi
+            ;;
+          *) echo "serve-static: PAPERCUTS_URL must start with http:// or https://; no papercuts widget" >&2 ;;
+        esac
+        if [ "$inject" = 1 ]; then
+          list=(${lib.escapeShellArgs local.papercutsPages})
+          extra=${lib.escapeShellArg (lib.optionalString (!local.papercutsGesture) " data-gesture=\"off\"")}
+          for page in "''${list[@]}"; do
+            [ -f "$site/$page" ] || continue
+            mkdir -p "$(dirname "$pages/$page")"
+            sed "0,/<\/head>/s||<script src=\"$url/papercuts.js\" data-repo=\"$repo\"$extra></script></head>|" "$site/$page" > "$pages/$page"
+          done
+        fi
+        usage_url=''${USAGE_URL:-}
+        usage_app=''${USAGE_APP:-}
+        usageloc=""
+        if [[ -n $usage_url ]]; then
+          token=""
+          [[ -r ''${USAGE_TOKEN_FILE:-/nonexistent} ]] && token=$(tr -d '[:space:]' < "$USAGE_TOKEN_FILE")
+          if [[ $usage_url =~ ^https?://[A-Za-z0-9._-]+(:[0-9]+)?/[A-Za-z0-9/._-]*$ && $usage_app =~ ^[a-z][a-z0-9-]{1,31}$ && $token =~ ^[A-Za-z0-9._~-]{32,256}$ ]]; then
+            echo "serve-static: usage events to $usage_url"
+            mkdir -p "$pages/_usage"
+            cp ${usageJs}/usage.js "$pages/_usage/usage.js"
+            usagepages=(${lib.escapeShellArgs local.papercutsPages})
+            for page in "''${usagepages[@]}"; do
+              src="$site/$page"
+              [ -f "$pages/$page" ] && src="$pages/$page"
+              [ -f "$src" ] || continue
+              mkdir -p "$(dirname "$pages/$page")"
+              sed "0,/<\/head>/s||<script src=\"/_usage/usage.js\" data-app=\"$usage_app\" data-version=\"${version}\" defer></script></head>|" "$src" > "$pages/$page.usage"
+              mv "$pages/$page.usage" "$pages/$page"
+            done
+            usageloc="location = /_usage/v1/logs { limit_except POST { deny all; } client_max_body_size 256k; resolver 127.0.0.11 valid=30s ipv6=off; set \$usage_upstream $usage_url; proxy_pass \$usage_upstream; proxy_set_header Authorization \"Bearer $token\"; proxy_set_header Cookie \"\"; proxy_connect_timeout 2s; proxy_send_timeout 2s; proxy_read_timeout 2s; error_page 502 503 504 =202 /_usage/accepted; }
+            location = /_usage/accepted { internal; return 202; }"
           else
-            echo "serve-static: PAPERCUTS_URL or PAPERCUTS_REPO is not plain; no papercuts widget" >&2
+            echo "serve-static: USAGE_URL, USAGE_APP or the token in USAGE_TOKEN_FILE is not plain; no usage script" >&2
           fi
-          ;;
-        *) echo "serve-static: PAPERCUTS_URL must start with http:// or https://; no papercuts widget" >&2 ;;
-      esac
-      if [ "$inject" = 1 ]; then
-        list=(${lib.escapeShellArgs local.papercutsPages})
-        for page in "''${list[@]}"; do
-          [ -f "$site/$page" ] || continue
-          mkdir -p "$(dirname "$pages/$page")"
-          sed "0,/<\/head>/s||<script src=\"$url/papercuts.js\" data-repo=\"$repo\"></script></head>|" "$site/$page" > "$pages/$page"
-        done
-      fi
-      # The version of this build for pages without a build step: GET /version.json.
-      [ -e "$site/version.json" ] || printf '{"version":"%s"}\n' "${version}" > "$pages/version.json"
-      devloc="location = /dev.html { return 404; }"
-      if [ "''${DEV_TOOLS:-}" = 1 ]; then
-        devloc=""
-        ${lib.optionalString custom ''cp ${devViewer}/dev.html ${devViewer}/dev-viewer.js "$pages/"''}
-      fi
-      fallback=$site/index.html
-      [ -f "$pages/index.html" ] && fallback=$pages/index.html
-      cat > /tmp/nginx/nginx.conf <<NGINX
-      daemon off;
-      worker_processes 1;
-      pid /tmp/nginx/nginx.pid;
-      error_log stderr warn;
-      events { worker_connections 256; }
-      http {
-        include ${pkgs.nginx}/conf/mime.types;
-        types { application/manifest+json webmanifest; text/javascript mjs; }
-        default_type application/octet-stream;
-        access_log off;
-        server_tokens off;
-        sendfile on;
-        gzip on;
-        gzip_types text/css text/javascript application/javascript application/json image/svg+xml application/manifest+json;
-        client_body_temp_path /tmp/nginx/body;
-        proxy_temp_path /tmp/nginx/proxy;
-        fastcgi_temp_path /tmp/nginx/fastcgi;
-        uwsgi_temp_path /tmp/nginx/uwsgi;
-        scgi_temp_path /tmp/nginx/scgi;
-        server {
-          listen 8000;
-          root /;
-          disable_symlinks off;
-          autoindex off;
-          location = /health { access_log off; default_type text/plain; return 200 "ok\n"; }
-          $devloc
-          location ^~ /assets/ {
-            add_header Cache-Control "public, max-age=31536000, immutable" always;
-            try_files $site\$uri =404;
-          }
-          location / {
-            add_header Cache-Control "no-cache" always;
-            try_files $pages\$uri $pages\''${uri}index.html $site\$uri $site\''${uri}index.html $fallback =404;
+        fi
+        # The version of this build for pages without a build step: GET /version.json.
+        [ -e "$site/version.json" ] || printf '{"version":"%s"}\n' "${version}" > "$pages/version.json"
+        devloc="location = /dev.html { return 404; }"
+        if [ "''${DEV_TOOLS:-}" = 1 ]; then
+          devloc=""
+          ${lib.optionalString custom ''cp ${devViewer}/dev.html ${devViewer}/dev-viewer.js "$pages/"''}
+        fi
+        fallback=$site/index.html
+        [ -f "$pages/index.html" ] && fallback=$pages/index.html
+        ${lib.optionalString (!local.spaFallback) "fallback="}
+        etag_of() { printf "'\"%s\"'" "$(sha256sum < "$1" | cut -c1-32)"; }
+        fallback_etag='""'
+        [ ! -f "$fallback" ] || fallback_etag=$(etag_of "$fallback")
+        {
+          echo "map \$uri \$page_etag { default \$site_etag;"
+          while IFS= read -r -d "" page; do
+            uri=$(printf '%s' "/''${page#"$pages"/}" | sed 's/["\\]/\\&/g')
+            echo "\"$uri\" $(etag_of "$page");"
+            [[ $uri != *index.html ]] || echo "\"''${uri%index.html}\" $(etag_of "$page");"
+          done < <(find "$pages" -type f -print0)
+          echo "}"
+          echo "map \$page_etag \$etag { default \$page_etag; \"\" $fallback_etag; }"
+        } > /tmp/nginx/etags.conf
+        tryfiles="$pages\$uri $pages\''${uri}index.html $site\$uri $site\''${uri}index.html $fallback =404"
+        cat > /tmp/nginx/nginx.conf <<NGINX
+        daemon off;
+        worker_processes 1;
+        pid /tmp/nginx/nginx.pid;
+        error_log stderr warn;
+        events { worker_connections 256; }
+        http {
+          include ${pkgs.nginx}/conf/mime.types;
+          types { application/manifest+json webmanifest; text/javascript mjs; }
+          default_type application/octet-stream;
+          access_log off;
+          server_tokens off;
+          absolute_redirect off;
+          sendfile on;
+          etag off;
+          if_modified_since off;
+          include ${etags};
+          include /tmp/nginx/etags.conf;
+          map "\$etag \$http_if_none_match" \$unchanged { default 0; "~^(\"[0-9a-f]+\") .*\1" 1; }
+          map \$status \$cache_page { default no-store; "~^[23]" no-cache; }
+          map \$status \$cache_hashed { default no-store; "~^(200|206|304)" "public, max-age=31536000, immutable"; }
+          gzip on;
+          gzip_types text/css text/javascript application/javascript application/json image/svg+xml application/manifest+json;
+          client_body_temp_path /tmp/nginx/body;
+          proxy_temp_path /tmp/nginx/proxy;
+          fastcgi_temp_path /tmp/nginx/fastcgi;
+          uwsgi_temp_path /tmp/nginx/uwsgi;
+          scgi_temp_path /tmp/nginx/scgi;
+          server {
+            listen 8000;
+            root /;
+            disable_symlinks off;
+            autoindex off;
+            add_header Cache-Control no-store always;
+            location = /health { access_log off; default_type text/plain; return 200 "ok\n"; }
+            $devloc
+            $usageloc
+            location ^~ /assets/ {
+              add_header Cache-Control \$cache_hashed always;
+              add_header ETag \$etag;
+              add_header Last-Modified "";
+              if (\$unchanged) { return 304; }
+              try_files $site\$uri =404;
+            }
+            location / {
+              add_header Cache-Control \$cache_page always;
+              add_header ETag \$etag;
+              add_header Last-Modified "";
+              if (\$unchanged) { return 304; }
+              try_files $tryfiles;
+            }
+            # A folder without the slash: redirect, so relative links in its index.html work.
+            # (The if always returns: an if that matches without returning would drop try_files.)
+            location ~ [^/]\$ {
+              add_header Cache-Control \$cache_page always;
+              add_header ETag \$etag;
+              add_header Last-Modified "";
+              if (\$unchanged) { return 304; }
+              if (-d $site\$uri) { return 301 \$uri/; }
+              try_files $tryfiles;
+            }
           }
         }
-      }
-      NGINX
-      exec ${pkgs.nginx}/bin/nginx -e stderr -c /tmp/nginx/nginx.conf
-    '';
-  };
+        NGINX
+        exec ${pkgs.nginx}/bin/nginx -e stderr -c /tmp/nginx/nginx.conf
+      '';
+    };
   staticConfig = {
     User = "1000:1000";
     Cmd = [ (lib.getExe serveStatic) ];
@@ -378,12 +494,16 @@ let
     contents = [
       pkgs.cacert
       pkgs.tzdata
+      usageJs
     ]
     ++ local.runtimePackages;
     fakeRootCommands = ''
-      mkdir -p data tmp
+      mkdir -p data tmp etc
       chown 1000:1000 data
       chmod 1777 tmp
+      # A name for uid 1000: ssh, git and others refuse to run for a user without one.
+      [ -e etc/passwd ] || printf 'root:x:0:0::/root:/noshell\napp:x:1000:1000::/data:/noshell\nnobody:x:65534:65534::/:/noshell\n' > etc/passwd
+      [ -e etc/group ] || printf 'root:x:0:\napp:x:1000:\nusers:x:100:\nnobody:x:65534:\n' > etc/group
       ${lib.concatMapStrings (d: ''
         mkdir -p ${lib.escapeShellArg d}
         chown 1000:1000 ${lib.escapeShellArg d}
@@ -408,8 +528,9 @@ let
           Env =
             baseEnv
             ++ [
-              # `docker exec <app> python ...` finds the app's environment.
-              "PATH=${backend.venv}/bin"
+              # `docker exec <app> python ...` finds the app's environment; /bin holds the
+              # runtimePackages of nix/local.nix (node, git, ...).
+              "PATH=${backend.venv}/bin:/bin"
               "STATIC_DIR=${frontend}"
               "DATA_DIR=/data"
               # X-Forwarded-* only from Traefik's network on the lab (lab-ctl creates `proxy` as
@@ -459,6 +580,14 @@ let
       echo "$ref"
     '';
   };
+  iconFolder = ../. + "/${local.iconDir}";
+  iconSrc = fs.toSource {
+    root = iconFolder;
+    fileset = fs.unions [
+      (fs.maybeMissing (iconFolder + "/icon.svg"))
+      (fs.maybeMissing (iconFolder + "/icons"))
+    ];
+  };
   icons = pkgs.writeShellApplication {
     name = "icons";
     runtimeInputs = [ pkgs.librsvg ];
@@ -472,9 +601,28 @@ let
       # maskable: the icon at 80% on a full square, so Android can cut any shape out of it
       tmp=$(mktemp -d)
       rsvg-convert -w 410 -h 410 icon.svg -o "$tmp/inner.png"
-      ${pkgs.imagemagick}/bin/magick -size 512x512 "xc:$(grep -oP 'data-bg="\K[^"]+' icon.svg || echo '#ffffff')" "$tmp/inner.png" -gravity center -composite icons/maskable-512.png
+      ${pkgs.imagemagick}/bin/magick -size 512x512 "xc:$(grep -oP 'data-bg="\K[^"]+' icon.svg || echo '#ffffff')" "$tmp/inner.png" -gravity center -composite -define png:exclude-chunks=date,time icons/maskable-512.png
       rm -r "$tmp"
+      sha256sum icon.svg | cut -d" " -f1 > icons/source.sha256
       echo "icons written to ${local.iconDir}/icons"
+    '';
+  };
+  npmSync = pkgs.writeShellApplication {
+    name = "npm-sync";
+    runtimeInputs = [
+      nodejs
+      pkgs.coreutils
+    ];
+    text = ''
+      for d in "$@"; do
+        [ -f "$d/package-lock.json" ] || continue
+        want="$(sha256sum "$d/package-lock.json" | cut -d" " -f1)"
+        have="$(cat "$d/node_modules/.lock-sha256" 2>/dev/null || true)"
+        if [ "$want" != "$have" ]; then
+          (cd "$d" && npm ci --no-audit --no-fund --loglevel=error)
+          echo "$want" >"$d/node_modules/.lock-sha256"
+        fi
+      done
     '';
   };
   genApi = pkgs.writeShellApplication {
@@ -487,7 +635,7 @@ let
     text = ''
       # frontend/src/api/openapi.json from the FastAPI app, then schema.d.ts from it.
       [ -d backend ] && [ -d frontend ] || { echo "gen-api: run in the repo root" >&2; exit 1; }
-      [ -d frontend/node_modules ] || (cd frontend && npm ci --no-audit --no-fund --loglevel=error)
+      ${lib.getExe npmSync} frontend
       (cd backend && DATA_DIR="$(mktemp -d)" python -m app.openapi) > frontend/src/api/openapi.json
       (cd frontend && npm run --silent gen:api)
       echo "frontend/src/api/openapi.json and schema.d.ts are up to date"
@@ -518,6 +666,87 @@ in
 
   checks.${system} = {
     image = image;
+    icons = pkgs.runCommand "${name}-icons-check" { } ''
+      ${lib.optionalString (builtins.pathExists iconFolder) "${iconUrls} source ${iconSrc}"}
+      ${lib.optionalString (frontend != null)
+        "${iconUrls} check ${frontend} ${
+          lib.optionalString (custom && local.service == null) stampedManifests
+        }"
+      }
+      touch $out
+    '';
+  }
+  // lib.optionalAttrs (!fullstack && local.service == null) {
+    usage-static =
+      pkgs.runCommand "${name}-usage-static"
+        {
+          nativeBuildInputs = [
+            pkgs.python3
+            pkgs.curlMinimal
+          ];
+        }
+        ''
+          printf '%s' tok_0123456789abcdef0123456789abcdef > token
+          cat > intake.py <<'PY'
+          import http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  self.rfile.read(int(self.headers["Content-Length"]))
+                  with open("got", "a") as f:
+                      f.write(f"{self.headers.get('Authorization')}|{self.headers.get('Cookie')}\n")
+                  self.send_response(200)
+                  self.send_header("Content-Length", "2")
+                  self.end_headers()
+                  self.wfile.write(b"{}")
+              def log_message(self, *a):
+                  pass
+          http.server.HTTPServer(("127.0.0.1", 47400), H).serve_forever()
+          PY
+          python3 -I intake.py &
+          intake=$!
+          USAGE_URL=http://127.0.0.1:47400/v1/logs USAGE_APP=demo USAGE_TOKEN_FILE=$PWD/token ${lib.getExe serveStatic} &
+          for _ in $(seq 150); do (exec 3<> /dev/tcp/127.0.0.1/47400) 2> /dev/null && up=1 && break; sleep 0.2; done
+          [ "''${up:-}" = 1 ] || { echo "the test intake on port 47400 did not answer within 30 s"; exit 1; }
+          for _ in $(seq 50); do curl -fs http://127.0.0.1:8000/health > /dev/null && break; sleep 0.2; done
+          curl -fs -o page.html http://127.0.0.1:8000/
+          grep -q 'data-app="demo"' page.html
+          (cd ${stampedManifests} && find . -name '*.webmanifest') | while read -r m; do
+            curl -fs "http://127.0.0.1:8000/$m" | cmp - "${stampedManifests}/$m"
+          done
+          curl -fs http://127.0.0.1:8000/_usage/usage.js | cmp -s - ${usageJs}/usage.js
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H 'Cookie: authelia_session=x' -d '{}' http://127.0.0.1:8000/_usage/v1/logs)
+          echo "intake up: $code"
+          [ "$code" = 200 ]
+          grep -qx 'Bearer tok_0123456789abcdef0123456789abcdef|None' got
+          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/_usage/v1/logs)" = 403 ]
+          kill $intake
+          start=$(date +%s%N)
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8000/_usage/v1/logs)
+          took=$(( ($(date +%s%N) - start) / 1000000 ))
+          echo "intake down: $code in $took ms"
+          [ "$code" = 202 ] && [ "$took" -lt 2500 ]
+          touch $out
+        '';
+  }
+  // lib.optionalAttrs (!fullstack && local.service == null) {
+    deploys =
+      let
+        build =
+          mark:
+          pkgs.runCommand "deploys-site-${mark}" { } ''
+            mkdir -p $out/sub $out/assets
+            for f in index.html other.html sub/index.html sw.js files.json 'a $b"c.txt' Case.txt case.txt Ä.txt; do
+              printf '<html><head></head>%s %02000d</html>' "$f ${mark}" 0 > "$out/$f"
+            done
+            printf '%02000d' 0 > $out/same.txt
+            echo 1 > $out/assets/app-${mark}.js
+          '';
+        server = mark: lib.getExe (serve (build mark) pkgs.emptyDirectory);
+      in
+      pkgs.runCommand "${name}-deploys" { } ''
+        ${python}/bin/python3 -I ${./check-deploys.py} ${server "AAAAAAAA"} ${server "BBBBBBBB"}
+        touch $out
+      '';
   }
   // lib.optionalAttrs (!custom) { frontend = frontendCheck; }
   // lib.optionalAttrs fullstack {
@@ -588,11 +817,7 @@ in
           (cd backend && uv sync --frozen --quiet) && export PATH="$PWD/backend/.venv/bin:$PATH"
         fi
       ''}
-      for d in frontend .; do
-        if [ -f "$d/package-lock.json" ] && [ ! -d "$d/node_modules" ]; then
-          (cd "$d" && npm ci --no-audit --no-fund --loglevel=error)
-        fi
-      done
+      ${lib.getExe npmSync} frontend .
       ${local.devShellHook}
     '';
   };

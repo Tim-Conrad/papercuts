@@ -6,6 +6,7 @@
       "!**/node_modules",
       "!.preview",
       "!docs",
+      "!nix/usage",
       "!test/browser/page.html"
     ]
   },

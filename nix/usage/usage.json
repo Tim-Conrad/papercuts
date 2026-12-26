@@ -1,0 +1,6 @@
+{
+  "source": "https://github.com/Tim-Conrad/usage",
+  "commit": "4dc2d62c440e75b7d5c4ee0e36313890c8d21107",
+  "build": "cd frontend && npm run build:sdk",
+  "sha256": "2f437a8022170bfabbca1f2e9d2245af4a765a12cc4913fea9a79d95a032f977"
+}
